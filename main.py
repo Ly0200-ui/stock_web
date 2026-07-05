@@ -1,15 +1,20 @@
 import streamlit as st
-import akshare as ak
 import pandas as pd
 import plotly.graph_objects as go
 import matplotlib.pyplot as plt
-from snownlp import SnowNLP
 import numpy as np
 import time
 import requests
 import json
 import os
 from datetime import timedelta
+
+# ===================== 双源数据导入 =====================
+import akshare as ak
+import baostock as bs
+
+# 如果将来要恢复 snownlp，取消注释下面一行
+# from snownlp import SnowNLP
 
 # ===================== 页面配置 =====================
 st.set_page_config(
@@ -35,7 +40,6 @@ plt.rcParams["font.sans-serif"] = ["SimHei", "Arial Unicode MS", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
 
 # ===================== AI 接口配置 =====================
-# 请将下面的 "sk-你的密钥" 替换成你的 DeepSeek API Key，或使用 st.secrets
 DEEPSEEK_API_KEY = st.secrets.get("DEEPSEEK_API_KEY", "sk-你的密钥")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1/chat/completions"
 
@@ -61,12 +65,12 @@ def deepseek_chat(prompt, model="deepseek-chat", temperature=0.7):
 def deepseek_light_chat(prompt):
     return deepseek_chat(prompt, model="deepseek-chat", temperature=0.3)
 
-# 预加载 SnowNLP
-@st.cache_resource
-def init_snownlp():
-    SnowNLP("测试").sentiments
-    return True
-_ = init_snownlp()
+# ===================== SnowNLP 预加载（已注释，恢复时取消注释） =====================
+# @st.cache_resource
+# def init_snownlp():
+#     SnowNLP("测试").sentiments
+#     return True
+# _ = init_snownlp()
 
 st.title("🤖 AI量化投研平台 · 四大模块全整合")
 
@@ -80,56 +84,75 @@ with st.sidebar:
     else:
         stock_list = st.multiselect("自选池", ["600036","002594","300750","601318","000858","000651"], default=["600036","002594"])
     
-    start_date = st.date_input("起始日期", pd.to_datetime("2022-01-01"))
-    end_date = st.date_input("结束日期", pd.to_datetime("today"))
+    # 时间范围选择
+    st.subheader("📅 数据范围")
+    time_quick = st.radio(
+        "快捷选择",
+        ["近1个月", "近3个月", "近6个月", "近1年", "自定义"],
+        index=3,
+        horizontal=True
+    )
+    
+    today = pd.to_datetime("today")
+    if time_quick == "近1个月":
+        default_start = today - pd.DateOffset(months=1)
+    elif time_quick == "近3个月":
+        default_start = today - pd.DateOffset(months=3)
+    elif time_quick == "近6个月":
+        default_start = today - pd.DateOffset(months=6)
+    elif time_quick == "近1年":
+        default_start = today - pd.DateOffset(years=1)
+    else:
+        default_start = pd.to_datetime("2022-01-01")
+    
+    if time_quick == "自定义":
+        start_date = st.date_input("起始日期 (手动)", value=default_start)
+    else:
+        st.caption(f"📌 自动选取：从 {default_start.strftime('%Y-%m-%d')} 开始")
+        start_date = default_start
+    
+    end_date = st.date_input("结束日期", value=today)
     
     st.subheader("技术参数")
     ma_short = st.slider("短期均线", 3, 10, 5)
     ma_mid = st.slider("中期均线", 15, 30, 20)
     ma_long = st.slider("长期均线", 50, 80, 60)
 
-# ===================== 数据获取（混合模式：真实 + 模拟） =====================
+# ===================== 数据获取（AKShare + BaoStock 双源 + 模拟保底） =====================
 @st.cache_data(ttl=3600, show_spinner="加载数据中...")
 def get_stock_data(code, s, e):
     # ---- 内部函数：计算技术指标 ----
     def calculate_indicators(df):
         if df.empty:
             return df
-        # 基础均线
         df[f"MA{ma_short}"] = df["收盘"].rolling(ma_short).mean()
         df[f"MA{ma_mid}"] = df["收盘"].rolling(ma_mid).mean()
         df[f"MA{ma_long}"] = df["收盘"].rolling(ma_long).mean()
-        # 金叉死叉
         df["金叉"] = (df[f"MA{ma_short}"] > df[f"MA{ma_mid}"]) & (df[f"MA{ma_short}"].shift(1) <= df[f"MA{ma_mid}"].shift(1))
         df["死叉"] = (df[f"MA{ma_short}"] < df[f"MA{ma_mid}"]) & (df[f"MA{ma_short}"].shift(1) >= df[f"MA{ma_mid}"].shift(1))
-        # EMA
         df["EMA20"] = df["收盘"].ewm(span=20, adjust=False).mean()
         df["EMA60"] = df["收盘"].ewm(span=60, adjust=False).mean()
         df["EMA120"] = df["收盘"].ewm(span=120, adjust=False).mean()
-        # MACD
         df["ema12"] = df["收盘"].ewm(span=12, adjust=False).mean()
         df["ema26"] = df["收盘"].ewm(span=26, adjust=False).mean()
         df["MACD"] = df["ema12"] - df["ema26"]
         df["signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
         df["macd_bar"] = df["MACD"] - df["signal"]
-        # ATR
         df["high-low"] = df["最高"] - df["最低"]
         df["high-pc"] = abs(df["最高"] - df["收盘"].shift(1))
         df["low-pc"] = abs(df["最低"] - df["收盘"].shift(1))
         df["TR"] = df[["high-low","high-pc","low-pc"]].max(axis=1)
         df["ATR"] = df["TR"].rolling(14).mean()
-        # VPA
         df["量能均值10"] = df["成交量"].rolling(10).mean()
         df["放量/缩量标记"] = df.apply(lambda x: "放量" if x["成交量"] > x["量能均值10"] else "缩量", axis=1)
         return df.dropna()
 
-    # ---- 内部函数：生成模拟数据 ----
+    # ---- 内部函数：生成模拟数据（最后保底） ----
     def generate_mock_data(code, start_date, end_date):
         days = (end_date - start_date).days + 1
         if days <= 0:
             days = 500
         date_list = pd.date_range(start=start_date, periods=days, freq='D')
-        # 根据股票代码生成不同的起始价格
         base_price = 50 + (hash(code) % 100)
         returns = np.random.normal(0.0005, 0.025, days)
         prices = [base_price]
@@ -147,33 +170,53 @@ def get_stock_data(code, s, e):
             '最低': low_prices,
             '成交量': np.random.randint(1000000, 8000000, days)
         })
-        # 修正极值
         df['最高'] = df[['开盘','收盘','最高']].max(axis=1)
         df['最低'] = df[['开盘','收盘','最低']].min(axis=1)
         return df
 
-    # ---- 尝试真实数据 ----
+    # ---- 核心：双源获取 ----
+    error_msgs = []
+
+    # 1. 尝试 AKShare（东方财富）
     try:
         df = ak.stock_zh_a_hist(symbol=code, period="daily",
                                 start_date=s.strftime("%Y%m%d"), end_date=e.strftime("%Y%m%d"),
                                 adjust="qfq")
         if not df.empty:
             return calculate_indicators(df)
-    except Exception:
-        pass
+    except Exception as e:
+        error_msgs.append(f"AKShare 失败: {str(e)}")
 
-    # 尝试备用接口（新浪）
+    # 2. AKShare 失败，尝试 BaoStock
     try:
-        df = ak.stock_zh_a_hist(symbol=code, period="daily",
-                                start_date=s.strftime("%Y%m%d"), end_date=e.strftime("%Y%m%d"),
-                                adjust="qfq")
-        if not df.empty:
-            return calculate_indicators(df)
-    except Exception:
-        pass
+        # 登录 BaoStock（无账号密码）
+        bs.login()
+        # 转换代码格式
+        if code.startswith('6'):
+            bs_code = f"sh.{code}"
+        elif code.startswith('0') or code.startswith('3'):
+            bs_code = f"sz.{code}"
+        else:
+            bs_code = code  # 备用
 
-    # ---- 真实数据失败，启用模拟数据 ----
-    st.warning(f"当前网络无法获取实时数据，显示【模拟演示数据】供学习使用")
+        rs = bs.query_history_k_data_plus(bs_code,
+            "date,open,high,low,close,volume",
+            start_date=s.strftime("%Y-%m-%d"), end_date=e.strftime("%Y-%m-%d"),
+            frequency="d", adjustflag="3")  # 3=不复权，可改为 2=前复权
+        df = rs.get_data()
+        bs.logout()
+
+        if not df.empty:
+            df.columns = ['日期', '开盘', '最高', '最低', '收盘', '成交量']
+            # 转换数据类型
+            for col in ['开盘', '最高', '最低', '收盘', '成交量']:
+                df[col] = pd.to_numeric(df[col])
+            return calculate_indicators(df)
+    except Exception as e:
+        error_msgs.append(f"BaoStock 失败: {str(e)}")
+
+    # 3. 都失败，使用模拟数据
+    st.warning(f"数据源获取失败：{', '.join(error_msgs)}，使用模拟数据")
     mock_df = generate_mock_data(code, s, e)
     return calculate_indicators(mock_df)
 
@@ -325,35 +368,33 @@ with news_tab2:
                 st.markdown(res)
     st.info("💡 指令模板：总结研报，提炼核心投资观点、风险点")
 
+# ===================== 群体情绪分析（已注释，恢复时取消注释） =====================
 with news_tab3:
-    if st.button("抓取股吧舆情 + AI情绪打分", use_container_width=True):
-        with st.spinner("爬取股吧..."):
-            try:
-                try:
-                    guba_df = ak.stock_guba_em(symbol=select_code)
-                except:
-                    guba_df = pd.DataFrame()
-                if not guba_df.empty:
-                    titles = guba_df["标题"].head(20)
-                    sentiments = []
-                    for t in titles:
-                        score = SnowNLP(t).sentiments
-                        if score < 0.3: mood = "悲观"
-                        elif score > 0.7: mood = "乐观"
-                        else: mood = "中性"
-                        sentiments.append({"标题": t, "情绪分": round(score,2), "定性": mood})
-                    result_df = pd.DataFrame(sentiments)
-                    st.dataframe(result_df, use_container_width=True, hide_index=True)
-                    pie_data = result_df["定性"].value_counts().reset_index()
-                    pie_data.columns = ["情绪", "数量"]
-                    fig_pie = go.Figure(go.Pie(labels=pie_data["情绪"], values=pie_data["数量"], hole=0.3))
-                    fig_pie.update_layout(height=300)
-                    st.plotly_chart(fig_pie, use_container_width=True)
-                else:
-                    st.warning("暂无法获取股吧数据，请本地网络尝试")
-            except Exception as e:
-                st.error(f"舆情抓取失败：{e}")
-    st.info("💡 AI提问模板：股吧、论坛对这只股票情绪偏向乐观还是悲观？")
+    st.info("💡 情绪分析功能暂时不可用（正在升级中），其他功能正常使用。")
+    # 如需恢复情绪分析，请取消下方注释，并确保 requirements.txt 中有 snownlp
+    # if st.button("抓取股吧舆情 + AI情绪打分", use_container_width=True):
+    #     with st.spinner("爬取股吧..."):
+    #         try:
+    #             guba_df = ak.stock_guba_em(symbol=select_code)
+    #             if not guba_df.empty:
+    #                 titles = guba_df["标题"].head(20)
+    #                 sentiments = []
+    #                 for t in titles:
+    #                     score = SnowNLP(t).sentiments
+    #                     if score < 0.3: mood = "悲观"
+    #                     elif score > 0.7: mood = "乐观"
+    #                     else: mood = "中性"
+    #                     sentiments.append({"标题": t, "情绪分": round(score,2), "定性": mood})
+    #                 result_df = pd.DataFrame(sentiments)
+    #                 st.dataframe(result_df, use_container_width=True, hide_index=True)
+    #                 pie_data = result_df["定性"].value_counts().reset_index()
+    #                 pie_data.columns = ["情绪", "数量"]
+    #                 fig_pie = go.Figure(go.Pie(labels=pie_data["情绪"], values=pie_data["数量"], hole=0.3))
+    #                 fig_pie.update_layout(height=300)
+    #                 st.plotly_chart(fig_pie, use_container_width=True)
+    #         except Exception as e:
+    #             st.error(f"舆情抓取失败：{e}")
+    # st.info("💡 AI提问模板：股吧、论坛对这只股票情绪偏向乐观还是悲观？")
 
 # ===================== 5. 复盘系统 =====================
 st.divider()
