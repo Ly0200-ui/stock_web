@@ -1,9 +1,9 @@
 streamlit
 akshare
+baostock
 pandas
 plotly
 matplotlib
 numpy
 requests
-snownlp
 openpyxl
