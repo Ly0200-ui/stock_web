@@ -1,0 +1,9 @@
+streamlit
+akshare
+pandas
+plotly
+matplotlib
+numpy
+requests
+snownlp
+openpyxl
